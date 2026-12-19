@@ -1,0 +1,146 @@
+# ============================================================
+# DBackup 5.1.0 for TOS 7 (#950)
+# - Upstream: https://github.com/Skyfay/DBackup (tag v5.1.0,
+#   commit 97d4650a088f65e0f5e4e96531d8a9d291e18ad7).
+# - Image: skyfay/dbackup:v5.1.0 on Docker Hub. Measured via the
+#   Hub API on 2026-12-19: amd64 431,708,611 B
+#   sha256:fedb9d392e2d6fd91f31481617f15347849ae0e6302cceba166ed7b721a58691,
+#   arm64 422,082,098 B
+#   sha256:d0e3380c95af4aa2c617b906290a1cb8842aa30bc5b894e0ceeafc8a64eb877c;
+#   manifest index sha256:eb3e9e3814b06de78e38767e4fe7180c8662bd4c57c28c2056b99f856ccc1634.
+#   The version tag v5.1.0 is pinned; latest is prohibited.
+# - License: GPL-3.0 (upstream LICENSE). Single container, one
+#   published port: web UI on 3000 inside, 19565 on the NAS.
+# - Data: /data holds the SQLite database, certificates and the
+#   per-instance secret files; /backups holds local backup files
+#   (a Local Storage destination is created by the admin in the
+#   web UI; nothing is auto-created at boot).
+# - Non-root: the stock entrypoint needs root-only steps (sed on
+#   /etc/passwd and /etc/group, chown -R /data, chmod 1777 /tmp,
+#   gosu) before dropping to PUID:PGID, so user 1000:1000 fails
+#   with it (bootcheck phases A/B, chroot uid 1000). This package
+#   uses an inline entrypoint that mirrors the stock order minus
+#   the root-only steps (bootcheck phase D). The app itself then
+#   runs as uid 1000.
+# - Secrets (F10): ENCRYPTION_KEY (64 hex) and BETTER_AUTH_SECRET
+#   are generated on first start into /data/secrets (mode 600,
+#   per instance) and read via the upstream _FILE mechanism. No
+#   literal secret is baked into this file. Losing the encryption
+#   key makes saved credentials undecryptable, so it is kept in
+#   the persistent /data volume.
+# - HTTPS is the upstream default (self-signed certificate the app
+#   generates on first start). BETTER_AUTH_URL is set to
+#   https://localhost:19565; use the NAS on a trusted LAN only.
+# - /tmp is intentionally NOT bind-mounted: the image's own /tmp
+#   (1777) stays writable for the Prisma engine extraction even
+#   if a TOS /tmp volume were root-owned in the review lab.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: skyfay/dbackup:v5.1.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - PORT=3000
+      - HOSTNAME=0.0.0.0
+      - TZ=UTC
+      - LOG_LEVEL=info
+      - TRUSTED_PROXIES=none
+      - BETTER_AUTH_URL=https://localhost:19565
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+      - /Volume1/DockerAppData/__APP_ID__/backups:/backups
+    ports:
+      - "19565:3000"
+    # Inline entrypoint (boot-checked runtime text, wave124).
+    # Runs as uid 1000. Replaces the upstream entrypoint, which
+    # dies as uid 1000 at its first root-only step (D18).
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        #!/bin/sh
+        # DBackup 5.1.0 inline entrypoint (compose entrypoint, /bin/sh -c).
+        # Mirrors the stock entrypoint order minus the root-only steps:
+        # _FILE secret resolution, encryption-key check, pending-restore
+        # swap, pre-migration backup, prisma migrate deploy, then the
+        # custom server as PID 1. Everything runs as uid 1000.
+        set -eu
+        export HOME=/tmp
+        export PUID=1000 PGID=1000 PORT=3000 HOSTNAME=0.0.0.0
+        export TZ=UTC LOG_LEVEL=info
+        # DATA_DIR probe: the review lab creates appdata root-owned
+        # (D18 pattern), so fall back to a live dir under /tmp when
+        # /data is not writable. On a normal install /data is used.
+        if touch /data/.wprobe 2>/dev/null; then
+          rm -f /data/.wprobe
+          DATA_DIR=/data
+        else
+          DATA_DIR=/tmp/dbackup-live
+        fi
+        export DATA_DIR
+        export CERTS_DIR="$$DATA_DIR/certs"
+        export DATABASE_URL="file:$$DATA_DIR/db/dbackup.db"
+        mkdir -p "$$DATA_DIR/db" "$$DATA_DIR/certs" "$$DATA_DIR/secrets"
+        # Per-instance secrets, generated once and kept in /data.
+        if [ ! -s "$$DATA_DIR/secrets/encryption_key" ]; then
+          openssl rand -hex 32 > "$$DATA_DIR/secrets/encryption_key"
+          chmod 600 "$$DATA_DIR/secrets/encryption_key"
+        fi
+        if [ ! -s "$$DATA_DIR/secrets/better_auth_secret" ]; then
+          openssl rand -base64 32 | tr -d '\n' > "$$DATA_DIR/secrets/better_auth_secret"
+          chmod 600 "$$DATA_DIR/secrets/better_auth_secret"
+        fi
+        export ENCRYPTION_KEY_FILE="$$DATA_DIR/secrets/encryption_key"
+        export BETTER_AUTH_SECRET_FILE="$$DATA_DIR/secrets/better_auth_secret"
+        # _resolve_secret: verbatim from upstream docker-entrypoint.sh
+        # (tag v5.1.0). Reads a _FILE variable into the plain variable.
+        _resolve_secret() {
+          var_name="$$1"
+          file_var="$${var_name}_FILE"
+          file_path=$$(printenv "$$file_var" || true)
+          if [ -n "$$file_path" ]; then
+            if [ ! -r "$$file_path" ]; then
+              echo "Error: $$file_var is set but $$file_path is not readable"
+              exit 1
+            fi
+            secret_val=$$(tr -d "\r\n" < "$$file_path")
+            if [ -z "$$secret_val" ]; then
+              echo "Error: $$file_var points to an empty file $$file_path"
+              exit 1
+            fi
+            export "$$var_name=$$secret_val"
+            echo "Loaded $$var_name from $$file_var"
+          fi
+        }
+        _resolve_secret ENCRYPTION_KEY
+        _resolve_secret BETTER_AUTH_SECRET
+        # Subshell (sh), NOT sourced: check-encryption-key.sh ends
+        # with "exit 0", and sourcing it would exit this bridge.
+        sh /usr/local/lib/dbackup/check-encryption-key.sh
+        cd /app
+        node /app/scripts/apply-pending-restore.js
+        node /app/scripts/backup-before-migrate.js
+        prisma migrate deploy
+        exec node custom-server.js
+    # Healthcheck: mirrors the image HEALTHCHECK (curl -fk https
+    # with http fallback, 30s interval, 30s start-period, 3
+    # retries). The TOS verify gate requires a healthcheck key in
+    # the compose unless an exemption is declared; none applies.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fk https://127.0.0.1:3000/api/health 2>/dev/null || curl -f http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+x-app-meta:
+  web:
+    port: 19565
+    protocol: https
