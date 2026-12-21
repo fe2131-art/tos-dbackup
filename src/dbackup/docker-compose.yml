@@ -31,6 +31,13 @@
 # - HTTPS is the upstream default (self-signed certificate the app
 #   generates on first start). BETTER_AUTH_URL is set to
 #   https://localhost:19565; use the NAS on a trusted LAN only.
+# -1 (2026-12-21, review C9/F5/T1): the live-dir fallback now
+#   imports readable data from a root-owned /data (db/certs/secrets,
+#   first boot only) and drops unreadable imported secret files
+#   before regenerating them; see research/terramaster-apps-950.md
+#   -1. The .lang description was corrected in the same change
+#   (database dumps are always full; no destination/job exists
+#   until the admin creates them).
 # - /tmp is intentionally NOT bind-mounted: the image's own /tmp
 #   (1777) stays writable for the Prisma engine extraction even
 #   if a TOS /tmp volume were root-owned in the review lab.
@@ -83,11 +90,38 @@ services:
           DATA_DIR=/data
         else
           DATA_DIR=/tmp/dbackup-live
+          # -1 (D18 fallback): import readable data from the
+          # root-owned /data first (fresh installs have nothing to
+          # import). cp -a copies the source dir mode onto the live
+          # dir, so chmod u+rwX right after (a 555 source would lock
+          # the live dir otherwise - HabitTrove cp -a trap).
+          mkdir -p "$$DATA_DIR/db" "$$DATA_DIR/certs" "$$DATA_DIR/secrets"
+          if [ ! -f "$$DATA_DIR/.imported" ]; then
+            for sub in db certs secrets; do
+              if [ -d "/data/$$sub" ] && [ -r "/data/$$sub" ]; then
+                cp -a "/data/$$sub/." "$$DATA_DIR/$$sub/" 2>/dev/null || true
+              else
+                echo "dbackup wrapper: /data/$$sub not readable, skipping import"
+              fi
+            done
+            chmod -R u+rwX "$$DATA_DIR" 2>/dev/null || true
+            touch "$$DATA_DIR/.imported"
+          fi
         fi
         export DATA_DIR
         export CERTS_DIR="$$DATA_DIR/certs"
         export DATABASE_URL="file:$$DATA_DIR/db/dbackup.db"
         mkdir -p "$$DATA_DIR/db" "$$DATA_DIR/certs" "$$DATA_DIR/secrets"
+        # -1: a root-owned 600 secret imported from /data is
+        # unreadable and unwritable, and _resolve_secret would exit 1
+        # on it. Drop such files and regenerate (the old key is lost,
+        # so backups sealed with it stay unrestorable - disclosed in
+        # .lang and Remarks).
+        for f in encryption_key better_auth_secret; do
+          if [ -e "$$DATA_DIR/secrets/$$f" ] && { [ ! -r "$$DATA_DIR/secrets/$$f" ] || [ ! -w "$$DATA_DIR/secrets/$$f" ]; }; then
+            rm -f "$$DATA_DIR/secrets/$$f"
+          fi
+        done
         # Per-instance secrets, generated once and kept in /data.
         if [ ! -s "$$DATA_DIR/secrets/encryption_key" ]; then
           openssl rand -hex 32 > "$$DATA_DIR/secrets/encryption_key"
